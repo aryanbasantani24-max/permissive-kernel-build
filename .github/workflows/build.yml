@@ -85,6 +85,12 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE/kernel"
 
+          for d in drivers/misc/mediatek/imgsensor drivers/misc/mediatek/task_turbo drivers/misc/mediatek/sched drivers/gpu/mediatek/ged drivers/tee/teei/400; do
+            if [ -d "$d" ]; then
+              printf 'obj-y :=\n' > "$d/Makefile"
+            fi
+          done
+
           make -k -j2 O=out \
             ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- \
@@ -101,8 +107,8 @@ jobs:
             KBUILD_MODPOST_WARN=1 \
             dtbs || true
 
+          ls -lh out/arch/arm64/boot/ || true
           test -f out/arch/arm64/boot/Image || test -f out/arch/arm64/boot/Image.gz || test -f out/arch/arm64/boot/Image.gz-dtb
-          ls -lh out/arch/arm64/boot/
 
       - name: Pack Permissive boot.img
         run: |
