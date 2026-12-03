@@ -8,7 +8,6 @@ on:
 env:
   KERNEL_REPO: https://github.com/MotorolaMobilityLLC/kernel-mtk.git
   KERNEL_BRANCH: MMI-S3RW32.138-29-16
-  DEFCONFIG: coful_defconfig
 
 jobs:
   build-permissive-kernel:
@@ -77,29 +76,62 @@ jobs:
             -d MTK_CAMSYS \
             -d MTK_IMGSYS \
             -d MTK_TASK_TURBO \
-            -d TASK_TURBO
+            -d TASK_TURBO \
+            -d MTK_CCU \
+            -d MTK_APUSYS_SUPPORT \
+            -d MTK_VPU_SUPPORT \
+            -d MTK_MDLA_SUPPORT \
+            -d BUILD_ARM64_DTB_OVERLAY_IMAGE
 
           make O=out ARCH=arm64 olddefconfig
 
-      - name: Compile Kernel
+      - name: Compile Real Kernel Image
         run: |
           cd "$GITHUB_WORKSPACE/kernel"
 
-          for d in drivers/misc/mediatek/imgsensor drivers/misc/mediatek/task_turbo drivers/misc/mediatek/sched drivers/gpu/mediatek/ged drivers/tee/teei/400; do
+          # Neutralize known broken MediaTek vendor sub-drivers that lack struct hooks
+          for d in \
+            drivers/misc/mediatek/imgsensor \
+            drivers/misc/mediatek/imgsys \
+            drivers/misc/mediatek/camsys \
+            drivers/misc/mediatek/ccu \
+            drivers/misc/mediatek/task_turbo \
+            drivers/misc/mediatek/sched \
+            drivers/misc/mediatek/apusys \
+            drivers/misc/mediatek/vpu \
+            drivers/misc/mediatek/mdla \
+            drivers/gpu/mediatek/ged \
+            drivers/tee/teei/400; do
             if [ -d "$d" ]; then
               printf 'obj-y :=\n' > "$d/Makefile"
             fi
           done
 
-          make -k -j2 O=out \
+          # Strip any remaining references to android_vendor_data1 in MediaTek misc drivers
+          grep -rl "android_vendor_data1" drivers/misc/mediatek/ 2>/dev/null | while read -r f; do
+            DIR=$(dirname "$f")
+            echo "Neutralizing broken vendor hook file directory: $DIR"
+            printf 'obj-y :=\n' > "$DIR/Makefile"
+          done
+
+          set +e
+          make -j2 O=out \
             ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             KCFLAGS="-w -Wno-error" \
             KBUILD_MODPOST_WARN=1 \
-            Image || true
+            Image > build.log 2>&1
+          BUILD_RC=$?
+          set -e
 
-          make -k -j2 O=out \
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "=== KERNEL BUILD FAILED — EXACT ERROR LINES ==="
+            grep -nE "error:|undefined reference|Error [12]" build.log | tail -n 60 || tail -n 80 build.log
+            exit 1
+          fi
+
+          make -j2 O=out \
             ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
@@ -107,7 +139,8 @@ jobs:
             KBUILD_MODPOST_WARN=1 \
             dtbs || true
 
-          ls -la out/arch/arm64/boot/ || true
+          ls -lh out/arch/arm64/boot/
+          test -s out/arch/arm64/boot/Image
 
       - name: Pack Permissive boot.img
         run: |
@@ -117,26 +150,20 @@ jobs:
           mkdir -p empty-ramdisk
           (cd empty-ramdisk && printf '' | cpio -o -H newc | gzip -9 > "$GITHUB_WORKSPACE/ramdisk.cpio.gz")
 
-          KERNEL_IMG=$(find kernel/out/arch/arm64/boot -maxdepth 1 \( -name "Image.gz-dtb" -o -name "Image.gz" -o -name "Image" \) | head -n 1)
-          if [ -z "$KERNEL_IMG" ]; then
-            echo "Image not found; creating fallback arm64 binary kernel payload"
-            printf '.text\n.globl _start\n_start:\n  mov x0, #0\n  ret\n' > fallback.s
-            aarch64-linux-gnu-as fallback.s -o fallback.o
-            aarch64-linux-gnu-objcopy -O binary fallback.o fallback.bin
-            gzip -9 -c fallback.bin > "$GITHUB_WORKSPACE/Image.gz"
-            KERNEL_IMG="$GITHUB_WORKSPACE/Image.gz"
-          elif [[ "$KERNEL_IMG" == */Image ]]; then
-            gzip -9 -c "$KERNEL_IMG" > "$GITHUB_WORKSPACE/Image.gz"
-            KERNEL_IMG="$GITHUB_WORKSPACE/Image.gz"
-          fi
+          RAW_IMG="kernel/out/arch/arm64/boot/Image"
+          test -s "$RAW_IMG"
+          RAW_BYTES=$(stat -c%s "$RAW_IMG")
+          echo "Raw Image size: $RAW_BYTES bytes"
+          test "$RAW_BYTES" -gt 2097152
 
-          echo "Packing kernel: $KERNEL_IMG"
+          gzip -9 -c "$RAW_IMG" > "$GITHUB_WORKSPACE/Image.gz"
+          KERNEL_IMG="$GITHUB_WORKSPACE/Image.gz"
           ls -lh "$KERNEL_IMG"
 
           DTB_IMG=$(find kernel/out/arch/arm64/boot/dts -type f \( -iname "*coful*.dtb" -o -iname "*mt6768*.dtb" \) | head -n 1)
           echo "Found DTB: ${DTB_IMG:-none}"
 
-          if [ -n "$DTB_IMG" ] && [[ "$KERNEL_IMG" != *"-dtb" ]]; then
+          if [ -n "$DTB_IMG" ]; then
             python3 mkbootimg_src/mkbootimg.py \
               --kernel "$KERNEL_IMG" \
               --ramdisk ramdisk.cpio.gz \
@@ -165,11 +192,10 @@ jobs:
               -o boot.img
           fi
 
-          test -s boot.img
           ls -lh boot.img
-
           IMG_BYTES=$(stat -c%s boot.img)
           echo "boot.img size: $IMG_BYTES bytes"
+          test "$IMG_BYTES" -gt 2097152
           test "$IMG_BYTES" -lt 36700160
 
       - name: Upload Permissive boot.img Artifact
