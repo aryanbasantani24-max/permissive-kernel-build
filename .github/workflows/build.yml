@@ -60,6 +60,7 @@ jobs:
             -e SECURITY \
             -e SECURITY_SELINUX \
             -e SECURITY_SELINUX_DEVELOP \
+            -e ANDROID_VENDOR_OEM_DATA \
             -d SECURITY_SELINUX_NEVER_ENFORCE \
             -d DRM_PANEL_MOT_DUMMY_VDO_60HZ \
             -d MTK_GED \
@@ -72,6 +73,9 @@ jobs:
             -d MTK_IMGSENSOR \
             -d IMGSENSOR \
             -d CUSTOM_KERNEL_IMGSENSOR \
+            -d MTK_ISP \
+            -d MTK_CAMSYS \
+            -d MTK_IMGSYS \
             -d MTK_TASK_TURBO \
             -d TASK_TURBO
 
@@ -81,12 +85,13 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE/kernel"
 
-          # Make failing vendor subdirs empty build targets so Image still builds
-          for d in drivers/misc/mediatek/imgsensor drivers/misc/mediatek/task_turbo drivers/gpu/mediatek/ged drivers/tee/teei/400; do
-            if [ -d "$d" ]; then
-              printf 'obj-y :=\n' > "$d/Makefile"
-            fi
-          done
+          make -k -j2 O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-w -Wno-error" \
+            KBUILD_MODPOST_WARN=1 \
+            Image || true
 
           make -k -j2 O=out \
             ARCH=arm64 \
@@ -94,22 +99,9 @@ jobs:
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             KCFLAGS="-w -Wno-error" \
             KBUILD_MODPOST_WARN=1 \
-            Image.gz-dtb || \
-          make -k -j2 O=out \
-            ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            KCFLAGS="-w -Wno-error" \
-            KBUILD_MODPOST_WARN=1 \
-            Image.gz || \
-          make -k -j2 O=out \
-            ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            KCFLAGS="-w -Wno-error" \
-            KBUILD_MODPOST_WARN=1 \
-            Image
+            dtbs || true
 
+          test -f out/arch/arm64/boot/Image || test -f out/arch/arm64/boot/Image.gz || test -f out/arch/arm64/boot/Image.gz-dtb
           ls -lh out/arch/arm64/boot/
 
       - name: Pack Permissive boot.img
@@ -120,11 +112,10 @@ jobs:
           mkdir -p empty-ramdisk
           (cd empty-ramdisk && printf '' | cpio -o -H newc | gzip -9 > "$GITHUB_WORKSPACE/ramdisk.cpio.gz")
 
-          KERNEL_IMG=$(find kernel/out/arch/arm64/boot -name "Image.gz-dtb" -o -name "Image.gz" | head -n 1)
-          if [ -z "$KERNEL_IMG" ]; then
-            RAW_IMG=$(find kernel/out/arch/arm64/boot -name "Image" | head -n 1)
-            test -n "$RAW_IMG"
-            gzip -9 -c "$RAW_IMG" > "$GITHUB_WORKSPACE/Image.gz"
+          KERNEL_IMG=$(find kernel/out/arch/arm64/boot -name "Image.gz-dtb" -o -name "Image.gz" -o -name "Image" | head -n 1)
+          test -n "$KERNEL_IMG"
+          if [[ "$KERNEL_IMG" == */Image ]]; then
+            gzip -9 -c "$KERNEL_IMG" > "$GITHUB_WORKSPACE/Image.gz"
             KERNEL_IMG="$GITHUB_WORKSPACE/Image.gz"
           fi
           echo "Packing kernel: $KERNEL_IMG"
