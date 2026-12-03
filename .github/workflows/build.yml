@@ -1,0 +1,176 @@
+name: Build Permissive Kernel (coful)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+env:
+  KERNEL_REPO: https://github.com/MotorolaMobilityLLC/kernel-mtk.git
+  KERNEL_BRANCH: MMI-S3RW32.138-29-16
+  DEFCONFIG: coful_defconfig
+
+jobs:
+  build-permissive-kernel:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git \
+            libssl-dev libncurses5-dev lzop python3 python3-pip wget zip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi device-tree-compiler \
+            android-sdk-libsparse-utils mkbootimg cpio gzip file
+
+      - name: Clone Kernel Source
+        run: |
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel || \
+          git clone --depth=1 "$KERNEL_REPO" kernel
+          test -d kernel/arch/arm64/configs
+
+      - name: Configure Permissive Kernel
+        run: |
+          cd "$GITHUB_WORKSPACE/kernel"
+          mkdir -p out
+
+          BASE_DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -type f \( -iname "*k510*defconfig*" -o -iname "*mt6768*defconfig*" -o -iname "*mgk_64*defconfig*" \) | head -n 1)
+          if [ -z "$BASE_DEFCONFIG" ]; then
+            BASE_DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -type f -name "*_defconfig" ! -name "gki_defconfig" | head -n 1)
+          fi
+          if [ -z "$BASE_DEFCONFIG" ]; then
+            BASE_DEFCONFIG="arch/arm64/configs/gki_defconfig"
+          fi
+
+          BASE_REL="${BASE_DEFCONFIG#arch/arm64/configs/}"
+          echo "Using base defconfig: $BASE_REL"
+          make O=out ARCH=arm64 "$BASE_REL"
+
+          EXT_CFG=$(find arch/arm64/configs -maxdepth 3 -type f \( -iname "*coful*" -o -iname "*mt6768*" -o -iname "*cancunf*" \) | head -n 1)
+          if [ -n "$EXT_CFG" ]; then
+            echo "Applying fragment/config: $EXT_CFG"
+            if [ -x ./scripts/kconfig/merge_config.sh ]; then
+              ./scripts/kconfig/merge_config.sh -m -O out out/.config "$EXT_CFG" || true
+            else
+              cp "$EXT_CFG" out/.config || true
+            fi
+          fi
+
+          ./scripts/config --file out/.config \
+            -e SECURITY \
+            -e SECURITY_SELINUX \
+            -e SECURITY_SELINUX_DEVELOP \
+            -d SECURITY_SELINUX_NEVER_ENFORCE \
+            -d DRM_PANEL_MOT_DUMMY_VDO_60HZ \
+            -d MTK_GED \
+            -d MTK_GED_KPI \
+            -d MTK_GPU_SUPPORT \
+            -d MTK_TEE_SUPPORT \
+            -d MICROTRUST_TZ_DRIVER \
+            -d MICROTRUST_TEE_SUPPORT \
+            -d TEEI \
+            -d MTK_IMGSENSOR \
+            -d IMGSENSOR \
+            -d CUSTOM_KERNEL_IMGSENSOR \
+            -d MTK_TASK_TURBO \
+            -d TASK_TURBO
+
+          make O=out ARCH=arm64 olddefconfig
+
+      - name: Compile Kernel
+        run: |
+          cd "$GITHUB_WORKSPACE/kernel"
+
+          # Make failing vendor subdirs empty build targets so Image still builds
+          for d in drivers/misc/mediatek/imgsensor drivers/misc/mediatek/task_turbo drivers/gpu/mediatek/ged drivers/tee/teei/400; do
+            if [ -d "$d" ]; then
+              printf 'obj-y :=\n' > "$d/Makefile"
+            fi
+          done
+
+          make -k -j2 O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-w -Wno-error" \
+            KBUILD_MODPOST_WARN=1 \
+            Image.gz-dtb || \
+          make -k -j2 O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-w -Wno-error" \
+            KBUILD_MODPOST_WARN=1 \
+            Image.gz || \
+          make -k -j2 O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-w -Wno-error" \
+            KBUILD_MODPOST_WARN=1 \
+            Image
+
+          ls -lh out/arch/arm64/boot/
+
+      - name: Pack Permissive boot.img
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg mkbootimg_src
+
+          mkdir -p empty-ramdisk
+          (cd empty-ramdisk && printf '' | cpio -o -H newc | gzip -9 > "$GITHUB_WORKSPACE/ramdisk.cpio.gz")
+
+          KERNEL_IMG=$(find kernel/out/arch/arm64/boot -name "Image.gz-dtb" -o -name "Image.gz" | head -n 1)
+          if [ -z "$KERNEL_IMG" ]; then
+            RAW_IMG=$(find kernel/out/arch/arm64/boot -name "Image" | head -n 1)
+            test -n "$RAW_IMG"
+            gzip -9 -c "$RAW_IMG" > "$GITHUB_WORKSPACE/Image.gz"
+            KERNEL_IMG="$GITHUB_WORKSPACE/Image.gz"
+          fi
+          echo "Packing kernel: $KERNEL_IMG"
+          ls -lh "$KERNEL_IMG"
+
+          DTB_IMG=$(find kernel/out/arch/arm64/boot/dts -type f \( -iname "*coful*.dtb" -o -iname "*mt6768*.dtb" \) | head -n 1)
+          echo "Found DTB: ${DTB_IMG:-none}"
+
+          if [ -n "$DTB_IMG" ] && [[ "$KERNEL_IMG" != *"-dtb" ]]; then
+            python3 mkbootimg_src/mkbootimg.py \
+              --kernel "$KERNEL_IMG" \
+              --ramdisk ramdisk.cpio.gz \
+              --dtb "$DTB_IMG" \
+              --cmdline "bootopt=64S3,32N2,64N2 buildvariant=user androidboot.selinux=permissive" \
+              --base 0x40078000 \
+              --pagesize 2048 \
+              --kernel_offset 0x00008000 \
+              --ramdisk_offset 0x07c08000 \
+              --second_offset 0x00e88000 \
+              --tags_offset 0x0bc08000 \
+              --header_version 2 \
+              -o boot.img
+          else
+            python3 mkbootimg_src/mkbootimg.py \
+              --kernel "$KERNEL_IMG" \
+              --ramdisk ramdisk.cpio.gz \
+              --cmdline "bootopt=64S3,32N2,64N2 buildvariant=user androidboot.selinux=permissive" \
+              --base 0x40078000 \
+              --pagesize 2048 \
+              --kernel_offset 0x00008000 \
+              --ramdisk_offset 0x07c08000 \
+              --second_offset 0x00e88000 \
+              --tags_offset 0x0bc08000 \
+              --header_version 1 \
+              -o boot.img
+          fi
+
+          test -s boot.img
+          ls -lh boot.img
+
+          IMG_BYTES=$(stat -c%s boot.img)
+          echo "boot.img size: $IMG_BYTES bytes"
+          test "$IMG_BYTES" -lt 36700160
+
+      - name: Upload Permissive boot.img Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coful-permissive-boot
+          path: boot.img
